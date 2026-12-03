@@ -252,19 +252,59 @@ def add_stream_routes(app: Any) -> None:
 
 def add_alignment_route(app: Any) -> None:
     import numpy as np
-    from fastapi import File, Form, HTTPException, Request, UploadFile
+    from fastapi import APIRouter, File, Form, HTTPException, Request, UploadFile
+    from fastapi.routing import APIRoute
     from starlette.concurrency import run_in_threadpool
 
-    align_lock = asyncio.Lock()
     logger = logging.getLogger("qwen.unified")
+    busy = False
+    inference: asyncio.Task | None = None
 
-    @app.post("/v1/audio/alignments")
+    class AlignmentRoute(APIRoute):
+        def get_route_handler(self):
+            handle = super().get_route_handler()
+
+            async def bounded(request: Request):
+                nonlocal busy
+                if getattr(request.app.state, "qwen_aligner", None) is None:
+                    raise HTTPException(503, "Alignment model unavailable")
+                if busy or (inference is not None and not inference.done()):
+                    raise HTTPException(503, "Alignment model busy", headers={"Retry-After": "1"})
+                busy = True
+                try:
+                    body = bytearray()
+                    async for chunk in request.stream():
+                        if len(body) + len(chunk) > MAX_ALIGN_BYTES + 128 * 1024:
+                            raise HTTPException(413, "Alignment request too large")
+                        body.extend(chunk)
+
+                    async def receive():
+                        return {"type": "http.request", "body": bytes(body), "more_body": False}
+
+                    return await handle(Request(request.scope, receive=receive))
+                finally:
+                    busy = False
+
+            return bounded
+
+    router = APIRouter(route_class=AlignmentRoute)
+
+    def infer(aligner, samples, text, language):
+        try:
+            result, = aligner.align(audio=(samples, ALIGN_SAMPLE_RATE), text=text, language=language)
+            return result
+        except Exception:
+            logger.exception("Single-segment forced alignment failed")
+            return None
+
+    @router.post("/v1/audio/alignments")
     async def align_file(
         request: Request,
         audio: UploadFile = File(...),
         text: str = Form(..., max_length=MAX_ALIGN_TEXT_CHARS),
         language: str = Form(..., max_length=64),
     ):
+        nonlocal inference
         if not text.strip() or not language.strip():
             raise HTTPException(400, "Text and language must not be blank")
 
@@ -288,42 +328,33 @@ def add_alignment_route(app: Any) -> None:
         if samples.size < ALIGN_SAMPLE_RATE // 2:
             samples = np.pad(samples, (0, ALIGN_SAMPLE_RATE // 2 - samples.size))
 
-        try:
-            async with align_lock:
-                job = asyncio.create_task(run_in_threadpool(
-                    aligner.align, audio=(samples, ALIGN_SAMPLE_RATE), text=text, language=language,
-                ))
-                try:
-                    result, = await asyncio.shield(job)
-                except asyncio.CancelledError:
-                    try:
-                        await asyncio.shield(job)
-                    except Exception:
-                        logger.exception("Cancelled alignment failed")
-                    raise
+        inference = asyncio.create_task(run_in_threadpool(infer, aligner, samples, text, language))
+        result = await asyncio.shield(inference)
+        if result is None:
+            raise HTTPException(503, "Alignment failed")
 
-            items = []
-            previous_end = 0.0
-            for item in result.items:
-                start, end = float(item.start_time), float(item.end_time)
-                valid = math.isfinite(start) and math.isfinite(end) and previous_end <= start < end <= duration
-                if valid:
-                    previous_end = end
-                items.append({
-                    "text": item.text,
-                    "start_time": start if valid else None,
-                    "end_time": end if valid else None,
-                })
-        except Exception:
-            logger.exception("Single-segment forced alignment failed")
-            raise HTTPException(503, "Alignment failed") from None
+        items = []
+        previous_end = 0.0
+        for item in result.items:
+            start, end = float(item.start_time), float(item.end_time)
+            valid = math.isfinite(start) and math.isfinite(end) and previous_end <= start < end <= duration
+            if valid:
+                previous_end = end
+            items.append({
+                "text": item.text,
+                "start_time": start if valid else None,
+                "end_time": end if valid else None,
+            })
 
         return {
             "text": text,
             "duration": duration,
-            "status": "aligned" if items and all(item["start_time"] is not None for item in items) else "partial_alignment",
+            "status": "valid_spans" if items and all(item["start_time"] is not None for item in items) else "partial_alignment",
+            "timing_source": "forced_aligner",
             "items": items,
         }
+
+    app.include_router(router)
 
 
 def main() -> None:
@@ -380,14 +411,17 @@ def main() -> None:
         )
         logging.getLogger("qwen.unified").info("Streaming SDK shares the native API engine; no second model loaded")
         if aligner_path:
-            from qwen_asr import Qwen3ForcedAligner
+            try:
+                from qwen_asr import Qwen3ForcedAligner
 
-            device = os.environ.get("QWEN3_ALIGNER_DEVICE", "cpu")
-            aligner = Qwen3ForcedAligner.from_pretrained(aligner_path, device_map=device)
-            state.qwen_aligner = aligner
-            state.qwen_alignment_languages = {
-                name.casefold(): name for name in (aligner.get_supported_languages() or [])
-            }
+                device = os.environ.get("QWEN3_ALIGNER_DEVICE", "cpu")
+                aligner = Qwen3ForcedAligner.from_pretrained(aligner_path, device_map=device)
+                state.qwen_alignment_languages = {
+                    name.casefold(): name for name in (aligner.get_supported_languages() or [])
+                }
+                state.qwen_aligner = aligner
+            except Exception:
+                logging.getLogger("qwen.unified").exception("Optional alignment model unavailable")
 
     api_server.build_app = build_app
     api_server.init_app_state = init_app_state
