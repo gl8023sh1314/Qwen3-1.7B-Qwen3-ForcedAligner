@@ -1,6 +1,7 @@
 import asyncio
 import concurrent.futures
 import logging
+import math
 import os
 import sys
 import time
@@ -12,6 +13,9 @@ from typing import Any
 MIN_AUDIO_SAMPLES = 400
 MAX_CONTEXT_CHARS = 4096
 SERVICE_REVISION = "2026-11-17.1"
+ALIGN_SAMPLE_RATE = 16000
+MAX_ALIGN_BYTES = 60 * ALIGN_SAMPLE_RATE * 4
+MAX_ALIGN_TEXT_CHARS = 16384
 
 
 def normalize_context(value: str | None) -> str:
@@ -246,12 +250,89 @@ def add_stream_routes(app: Any) -> None:
     app.router.lifespan_context = lifespan
 
 
+def add_alignment_route(app: Any) -> None:
+    import numpy as np
+    from fastapi import File, Form, HTTPException, Request, UploadFile
+    from starlette.concurrency import run_in_threadpool
+
+    align_lock = asyncio.Lock()
+    logger = logging.getLogger("qwen.unified")
+
+    @app.post("/v1/audio/alignments")
+    async def align_file(
+        request: Request,
+        audio: UploadFile = File(...),
+        text: str = Form(..., max_length=MAX_ALIGN_TEXT_CHARS),
+        language: str = Form(..., max_length=64),
+    ):
+        if not text.strip() or not language.strip():
+            raise HTTPException(400, "Text and language must not be blank")
+
+        pcm = await audio.read(MAX_ALIGN_BYTES + 1)
+        if len(pcm) > MAX_ALIGN_BYTES:
+            raise HTTPException(413, "Alignment input exceeds 60 seconds")
+        if not pcm or len(pcm) % 4:
+            raise HTTPException(400, "Expect 16 kHz mono float32 little-endian PCM")
+        samples = np.frombuffer(pcm, dtype="<f4").astype(np.float32, copy=True)
+        if not np.isfinite(samples).all() or np.abs(samples).max() > 1:
+            raise HTTPException(400, "PCM samples must be finite and within [-1, 1]")
+
+        aligner = request.app.state.qwen_aligner
+        supported = request.app.state.qwen_alignment_languages
+        language = language.strip().casefold()
+        if supported and language not in supported:
+            raise HTTPException(422, "Unsupported alignment language")
+        language = supported.get(language, language.capitalize())
+
+        duration = samples.size / ALIGN_SAMPLE_RATE
+        if samples.size < ALIGN_SAMPLE_RATE // 2:
+            samples = np.pad(samples, (0, ALIGN_SAMPLE_RATE // 2 - samples.size))
+
+        try:
+            async with align_lock:
+                job = asyncio.create_task(run_in_threadpool(
+                    aligner.align, audio=(samples, ALIGN_SAMPLE_RATE), text=text, language=language,
+                ))
+                try:
+                    result, = await asyncio.shield(job)
+                except asyncio.CancelledError:
+                    try:
+                        await asyncio.shield(job)
+                    except Exception:
+                        logger.exception("Cancelled alignment failed")
+                    raise
+
+            items = []
+            previous_end = 0.0
+            for item in result.items:
+                start, end = float(item.start_time), float(item.end_time)
+                valid = math.isfinite(start) and math.isfinite(end) and previous_end <= start < end <= duration
+                if valid:
+                    previous_end = end
+                items.append({
+                    "text": item.text,
+                    "start_time": start if valid else None,
+                    "end_time": end if valid else None,
+                })
+        except Exception:
+            logger.exception("Single-segment forced alignment failed")
+            raise HTTPException(503, "Alignment failed") from None
+
+        return {
+            "text": text,
+            "duration": duration,
+            "status": "aligned" if items and all(item["start_time"] is not None for item in items) else "partial_alignment",
+            "items": items,
+        }
+
+
 def main() -> None:
     os.environ.pop("PYTHONPATH", None)
     os.environ["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"
     os.environ["CUDA_VISIBLE_DEVICES"] = "4"
     os.environ["HF_HUB_OFFLINE"] = "1"
     os.environ["TRANSFORMERS_OFFLINE"] = "1"
+    aligner_path = os.environ.get("QWEN3_ALIGNER_MODEL")
 
     import vllm
     import uvloop
@@ -280,6 +361,8 @@ def main() -> None:
     def build_app(args, supported_tasks=None):
         app = original_build(args, supported_tasks)
         add_stream_routes(app)
+        if aligner_path:
+            add_alignment_route(app)
         return app
 
     async def init_app_state(engine_client, state, args, supported_tasks=None):
@@ -296,6 +379,15 @@ def main() -> None:
             max_inference_batch_size=1,
         )
         logging.getLogger("qwen.unified").info("Streaming SDK shares the native API engine; no second model loaded")
+        if aligner_path:
+            from qwen_asr import Qwen3ForcedAligner
+
+            device = os.environ.get("QWEN3_ALIGNER_DEVICE", "cpu")
+            aligner = Qwen3ForcedAligner.from_pretrained(aligner_path, device_map=device)
+            state.qwen_aligner = aligner
+            state.qwen_alignment_languages = {
+                name.casefold(): name for name in (aligner.get_supported_languages() or [])
+            }
 
     api_server.build_app = build_app
     api_server.init_app_state = init_app_state
