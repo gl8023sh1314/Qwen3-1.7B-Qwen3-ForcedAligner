@@ -358,12 +358,12 @@ def add_alignment_route(app: Any) -> None:
 
 
 def main() -> None:
+    aligner_path = os.environ.get("QWEN3_ALIGNER_MODEL", "/data/model/asr/Qwen3-ForcedAligner-0.6B")
     os.environ.pop("PYTHONPATH", None)
     os.environ["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"
-    os.environ["CUDA_VISIBLE_DEVICES"] = "4"
+    os.environ["CUDA_VISIBLE_DEVICES"] = "4,5" if aligner_path else "4"
     os.environ["HF_HUB_OFFLINE"] = "1"
     os.environ["TRANSFORMERS_OFFLINE"] = "1"
-    aligner_path = os.environ.get("QWEN3_ALIGNER_MODEL")
 
     import vllm
     import uvloop
@@ -414,8 +414,7 @@ def main() -> None:
             try:
                 from qwen_asr import Qwen3ForcedAligner
 
-                device = os.environ.get("QWEN3_ALIGNER_DEVICE", "cpu")
-                aligner = Qwen3ForcedAligner.from_pretrained(aligner_path, device_map=device)
+                aligner = Qwen3ForcedAligner.from_pretrained(aligner_path, device_map="cuda:1")
                 state.qwen_alignment_languages = {
                     name.casefold(): name for name in (aligner.get_supported_languages() or [])
                 }
