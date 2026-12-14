@@ -397,14 +397,19 @@ def add_timestamp_routes(app: Any) -> None:
         # Compute stats in the decode worker thread to avoid blocking the asyncio event loop.
         if audio.size:
             audio_f64 = audio.astype(np.float64)
-            rms = float(np.sqrt(np.dot(audio_f64, audio_f64) / audio.size))
+            # Avoid BLAS here while other requests may be starting FFmpeg.
+            rms = float(np.sqrt(
+                np.einsum("i,i->", audio_f64, audio_f64, optimize=False) / audio.size
+            ))
             peak = float(np.max(np.abs(audio)))
         else:
             rms = 0.0
             peak = 0.0
         if tail.size:
             tail_f64 = tail.astype(np.float64)
-            tail_rms = float(np.sqrt(np.dot(tail_f64, tail_f64) / tail.size))
+            tail_rms = float(np.sqrt(
+                np.einsum("i,i->", tail_f64, tail_f64, optimize=False) / tail.size
+            ))
             tail_peak = float(np.max(np.abs(tail)))
         else:
             tail_rms = 0.0
@@ -941,6 +946,9 @@ def add_stream_routes(app: Any) -> None:
 
 
 def main() -> None:
+    # Configure OpenBLAS before dependencies load it.
+    os.environ["OPENBLAS_NUM_THREADS"] = "1"
+
     os.environ.pop("PYTHONPATH", None)
     configure_gpu_devices()
     os.environ["HF_HUB_OFFLINE"] = "1"
